@@ -103,7 +103,8 @@ int main (int argc, char** argv)
     if (mode == "--tunnel-check")
     {
         const double secs = argc > 2 ? juce::String (argv[2]).getDoubleValue() : 120.0;
-        while (hub.getPublicUrl().isEmpty() && juce::Time::getMillisecondCounterHiRes() - drv.t0 < secs * 1000.0)
+        while (hub.getTunnelState() != TunnelState::online && hub.getTunnelState() != TunnelState::unconfirmed
+               && juce::Time::getMillisecondCounterHiRes() - drv.t0 < secs * 1000.0)
         {
             drv.processDue();
             juce::Thread::sleep (2);
@@ -111,7 +112,7 @@ int main (int argc, char** argv)
         const auto url = hub.getPublicUrl();
         std::cout << "verified URL: " << (url.isEmpty() ? juce::String ("(none)") : url)
                   << " after " << (juce::Time::getMillisecondCounterHiRes() - drv.t0) / 1000.0 << " s" << std::endl;
-        bool ok = url.isNotEmpty();
+        bool ok = url.isNotEmpty() && hub.getTunnelState() == TunnelState::online;
         if (ok)
         {
             int status = 0;

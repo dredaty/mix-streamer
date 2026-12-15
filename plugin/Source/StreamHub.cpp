@@ -209,11 +209,12 @@ private:
 
 //==============================================================================
 /** Runs `cloudflared tunnel --url http://127.0.0.1:<port>` and parses the public URL.
-    The URL is only handed out (Copy Link) after it has been verified end-to-end:
+    The URL is handed out as soon as cloudflared registers; a background check then
+    tells whether it really works for listeners ("warming up" -> "Online"):
     1) the zone's authoritative DNS servers know the hostname (asked directly, so no
        resolver anywhere caches an early "does not exist" answer), and
     2) GET <url>/api/status through the tunnel returns this instance's token.
-    If that doesn't happen within 3 min, cloudflared is restarted (new URL). */
+    The tunnel is never restarted because of the check (a client may already have the link). */
 class CloudflaredTunnel : public juce::Thread
 {
 public:
@@ -318,6 +319,12 @@ private:
     void startVerifier (const juce::String& candidate)
     {
         stopVerifier();
+        {
+            // Hand the link out right away (as before); the check below only upgrades
+            // the status from "warming up" to "Online" once it is confirmed.
+            const juce::ScopedLock sl (lock);
+            verifiedUrl = candidate;
+        }
         state = TunnelState::verifying;
         auto v = std::make_unique<Verifier> (*this, candidate);
         v->startThread();
@@ -347,7 +354,6 @@ private:
         {
             { const juce::ScopedLock sl (lock); verifiedUrl = url; }
             state = TunnelState::online;
-            failedVerifications = 0;
             logLine ("[link verified" + note + "] " + url);
         };
 
@@ -396,18 +402,9 @@ private:
         }
         if (th.threadShouldExit()) return;
 
-        if (++failedVerifications <= 2)
-        {
-            logLine ("[link not reachable after 3 min - restarting tunnel for a new link]");
-            restartRequested = true;
-            const juce::ScopedLock sl (lock);
-            if (proc != nullptr) proc->kill();
-        }
-        else
-        {
-            // The check itself may be what's failing (e.g. filtered network). Don't loop forever.
-            setVerified (" UNCONFIRMED - check failed 3x, handing out link anyway");
-        }
+        // Never restart the tunnel because of this check: a client may already have the link.
+        logLine ("[link not confirmed within 3 min - leaving the tunnel as it is]");
+        state = TunnelState::unconfirmed;
     }
 
     void run() override
@@ -523,7 +520,6 @@ private:
     std::unique_ptr<Verifier> verifier;
     std::atomic<TunnelState> state { TunnelState::idle };
     std::atomic<bool> restartRequested { false };
-    std::atomic<int> failedVerifications { 0 };
     juce::CriticalSection logLock;
     std::unique_ptr<juce::FileOutputStream> log;
 };

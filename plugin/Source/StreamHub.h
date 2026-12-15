@@ -8,7 +8,7 @@ using Packet = std::shared_ptr<const juce::MemoryBlock>;
 class ListenerConnection;
 class CloudflaredTunnel;
 
-enum class TunnelState { idle, starting, verifying, online, missingBinary, disabled, error };
+enum class TunnelState { idle, starting, verifying, online, unconfirmed, missingBinary, disabled, error };
 
 /**
  * Process-wide singleton (use via juce::SharedResourcePointer<StreamHub>).

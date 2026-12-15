@@ -114,7 +114,10 @@ namespace DnsProbe
             const int r = parseResponse (buf, n, id);
             if (r >= 0)
             {
-                detail = (r == 1 ? "exists" : "not yet") + juce::String (" (") + servers[i] + ")";
+                detail = (r == 1 ? "exists" : "not yet") + juce::String (" (") + servers[i]
+                       + ", rcode " + juce::String (buf[3] & 0x0f) + ", aa " + juce::String ((buf[2] >> 2) & 1)
+                       + ", an " + juce::String ((buf[6] << 8) | buf[7])
+                       + ", ns " + juce::String ((buf[8] << 8) | buf[9]) + ")";
                 return r;
             }
         }
