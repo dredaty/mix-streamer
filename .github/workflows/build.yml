@@ -1,9 +1,8 @@
 name: Build
 
+# Manual only (Actions -> Build -> Run workflow): builds cost free-plan minutes and
+# macOS runners are often unavailable, so we build when a version is ready to ship.
 on:
-  push:
-    branches: [main]
-    paths-ignore: ["**.md"]          # README changes don't need a build
   workflow_dispatch:
 
 # a newer push cancels the build still running for an older one (saves minutes)
