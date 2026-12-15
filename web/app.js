@@ -2,7 +2,9 @@
   "use strict";
   const HEADER = 16, MAGIC = 0x3153584d;
   const $ = (id) => document.getElementById(id);
-  const wsBase = (location.protocol === "https:" ? "wss://" : "ws://") + location.host;
+  // relative to the page, so the player also works under /<session code>/
+  const basePath = location.pathname.replace(/[^/]*$/, "");
+  const wsBase = (location.protocol === "https:" ? "wss://" : "ws://") + location.host + basePath;
 
   let ctx = null, node = null, ws = null, playing = false;
   let fmt = null;                 // {sampleRate, bitDepth, channels} of the stream
@@ -15,7 +17,7 @@
   // ------------------------------------------------------------ status polling
   async function pollStatus() {
     try {
-      const s = await fetch("/api/status", { cache: "no-store" }).then((r) => r.json());
+      const s = await fetch("api/status", { cache: "no-store" }).then((r) => r.json());
       setSource(s.sourceConnected);
       if (!playing && s.format) showFormat(s.format);
     } catch { setSource(null); }
@@ -99,7 +101,7 @@
   // ------------------------------------------------------------ websocket
   function connect() {
     lastSeq = -1;
-    ws = new WebSocket(wsBase + "/listen");
+    ws = new WebSocket(wsBase + "listen");
     ws.binaryType = "arraybuffer";
     ws.onopen = () => msg("Connected — buffering…");
     ws.onmessage = (e) => {

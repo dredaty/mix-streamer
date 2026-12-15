@@ -1,6 +1,7 @@
 #include "StreamHub.h"
 #include "Sha1.h"
 #include "DnsProbe.h"
+#include "StreamSettings.h"
 #include "BinaryData.h"
 #include <deque>
 
@@ -218,8 +219,12 @@ private:
 class CloudflaredTunnel : public juce::Thread
 {
 public:
-    CloudflaredTunnel (int localPort, juce::String instanceToken)
-        : juce::Thread ("MixStreamer Tunnel"), port (localPort), token (std::move (instanceToken)) {}
+    /** Quick tunnel when `namedToken` is empty, otherwise `cloudflared tunnel run --token`
+        with the public link `namedUrl` (https://<host>/<code>/). */
+    CloudflaredTunnel (int localPort, juce::String instanceToken,
+                       juce::String namedTunnelToken = {}, juce::String namedLinkUrl = {})
+        : juce::Thread ("MixStreamer Tunnel"), port (localPort), token (std::move (instanceToken)),
+          namedToken (std::move (namedTunnelToken)), namedUrl (std::move (namedLinkUrl)) {}
     ~CloudflaredTunnel() override { stop(); }
 
     void stop()
@@ -367,15 +372,17 @@ private:
         const auto t0 = juce::Time::getMillisecondCounter();
         auto elapsed = [t0] { return juce::Time::getMillisecondCounter() - t0; };
         // Quick-tunnel DNS records can take well over a minute to appear (measured in CI),
-        // so wait long before giving up on this URL.
-        constexpr juce::uint32 timeoutMs = 180000;
+        // so wait long before giving up on this URL. A named tunnel's DNS record is
+        // permanent: it is either reachable within seconds or misconfigured.
+        const bool named = namedToken.isNotEmpty();
+        const juce::uint32 timeoutMs = named ? 60000 : 180000;
 
         auto stamp = [&] { return "[" + juce::String (elapsed() / 1000.0, 1) + " s] "; };
 
         // 1) wait until the hostname exists, asking the zone's authoritative servers
         //    directly (no resolver in between that could cache an early "doesn't exist")
         bool dnsUnknown = false;
-        for (int attempt = 0; ! th.threadShouldExit() && elapsed() < timeoutMs; ++attempt)
+        for (int attempt = 0; ! named && ! th.threadShouldExit() && elapsed() < timeoutMs; ++attempt)
         {
             juce::String detail;
             const int r = DnsProbe::lookup (host, "trycloudflare.com", detail);
@@ -403,7 +410,7 @@ private:
         if (th.threadShouldExit()) return;
 
         // Never restart the tunnel because of this check: a client may already have the link.
-        logLine ("[link not confirmed within 3 min - leaving the tunnel as it is]");
+        logLine ("[link not confirmed within " + juce::String (timeoutMs / 1000) + " s - leaving the tunnel as it is]");
         state = TunnelState::unconfirmed;
     }
 
@@ -434,9 +441,15 @@ private:
             state = TunnelState::starting;
             restartRequested = false;
             juce::ChildProcess child;
-            const juce::StringArray args { bin.getFullPathName(), "tunnel", "--no-autoupdate",
-                                           "--url", "http://127.0.0.1:" + juce::String (port) };
-            logLine ("$ " + args.joinIntoString (" "));
+            const bool named = namedToken.isNotEmpty();
+            const juce::StringArray args = named
+                ? juce::StringArray { bin.getFullPathName(), "tunnel", "--no-autoupdate", "run", "--token", namedToken }
+                : juce::StringArray { bin.getFullPathName(), "tunnel", "--no-autoupdate",
+                                      "--url", "http://127.0.0.1:" + juce::String (port) };
+            auto shown = args.joinIntoString (" ");
+            if (named) shown = shown.replace (namedToken, "<token>");   // never write the secret to the log
+            logLine ("$ " + shown);
+            authFailed = false;
 
             if (! child.start (args, juce::ChildProcess::wantStdOut | juce::ChildProcess::wantStdErr))
             {
@@ -463,7 +476,13 @@ private:
 
                 logLine (line);
                 if (candidate.isEmpty())
-                    candidate = extractUrl (line);
+                    candidate = named ? namedUrl : extractUrl (line);
+                if (named && (line.containsIgnoreCase ("Unauthorized") || line.containsIgnoreCase ("token is not valid")
+                              || line.containsIgnoreCase ("Invalid tunnel secret")))
+                {
+                    authFailed = true;
+                    state = TunnelState::authError;
+                }
                 if (line.contains ("Registered tunnel connection"))
                     registered = true;
 
@@ -491,6 +510,14 @@ private:
                 wait (1000);
                 continue;
             }
+            if (authFailed)
+            {
+                // Wrong / revoked token: retrying fast won't help. Keep the message visible.
+                state = TunnelState::authError;
+                logLine ("[tunnel token rejected by Cloudflare - check Link setup]");
+                wait (30000);
+                continue;
+            }
             state = TunnelState::error;
             logLine ("[cloudflared exited, restarting]");
             wait (backoffMs);
@@ -514,6 +541,8 @@ private:
 
     const int port;
     const juce::String token;
+    const juce::String namedToken, namedUrl;
+    std::atomic<bool> authFailed { false };
     juce::CriticalSection lock;          // proc, verifiedUrl, verifier
     juce::ChildProcess* proc = nullptr;
     juce::String verifiedUrl;
@@ -531,11 +560,7 @@ StreamHub::StreamHub() : juce::Thread ("MixStreamer HTTP"),
 
 StreamHub::~StreamHub()
 {
-    if (tunnel) tunnel->stop();
-    stopThread (3000);   // accept loop polls every 200 ms
-    server.close();
-    const juce::ScopedLock sl (lock);
-    listeners.clear();
+    deactivate();
 }
 
 void StreamHub::activate()
@@ -543,17 +568,58 @@ void StreamHub::activate()
     const juce::ScopedLock sl (lock);
     if (active.load()) return;
 
-    if (! server.createListener (0, "127.0.0.1"))
+    // after a failure (e.g. port busy) retry at most every 3 s
+    static std::atomic<juce::uint32> lastFailureMs { 0 };
+    if (lastFailureMs.load() != 0 && nowMs() - lastFailureMs.load() < 3000) return;
+
+    const auto settings = StreamSettings::load();
+    const bool noTunnel = juce::SystemStats::getEnvironmentVariable ("MIXSTREAMER_NO_TUNNEL", {}) == "1";
+    const bool named = settings.isSet() && ! noTunnel;
+    const int wantedPort = named ? StreamSettings::namedTunnelPort : 0;
+
+    if (! server.createListener (wantedPort, "127.0.0.1"))
+    {
+        serverError = named ? "Port " + juce::String (wantedPort) + " is in use (another DAW running Samov Streamer?)"
+                            : juce::String ("Cannot open a local network port");
+        lastFailureMs = juce::jmax ((juce::uint32) 1, nowMs());
         return;
+    }
+    serverError.clear();
+    lastFailureMs = 0;
     port = server.getBoundPort();
+    namedMode = named;
+    sessionPrefix = named ? "/" + StreamSettings::newSessionCode() : juce::String();
     startThread();
 
-    if (juce::SystemStats::getEnvironmentVariable ("MIXSTREAMER_NO_TUNNEL", {}) != "1")
+    if (! noTunnel)
     {
-        tunnel = std::make_unique<CloudflaredTunnel> (port.load(), instanceToken);
-        tunnel->startThread();
+        auto t = named ? std::make_unique<CloudflaredTunnel> (port.load(), instanceToken, settings.token,
+                                                               "https://" + settings.host + sessionPrefix + "/")
+                       : std::make_unique<CloudflaredTunnel> (port.load(), instanceToken);
+        t->startThread();
+        const juce::ScopedLock tl (tunnelLock);
+        tunnel = std::move (t);
     }
     active = true;
+}
+
+void StreamHub::deactivate()
+{
+    std::unique_ptr<CloudflaredTunnel> old;
+    {
+        const juce::ScopedLock tl (tunnelLock);
+        old = std::move (tunnel);
+    }
+    if (old != nullptr) old->stop();
+    old.reset();
+
+    stopThread (3000);   // accept loop polls every 200 ms (must not hold `lock` here)
+    server.close();
+    const juce::ScopedLock sl (lock);
+    listeners.clear();
+    listenerCount = 0;
+    namedMode = false;
+    active = false;
 }
 
 bool StreamHub::claimSource (const void* owner) noexcept
@@ -570,12 +636,14 @@ void StreamHub::releaseSource (const void* owner) noexcept
 
 juce::String StreamHub::getPublicUrl() const
 {
+    const juce::ScopedLock tl (tunnelLock);
     return tunnel ? tunnel->getUrl() : juce::String();
 }
 
 TunnelState StreamHub::getTunnelState() const
 {
     if (! active.load()) return TunnelState::idle;
+    const juce::ScopedLock tl (tunnelLock);
     return tunnel ? tunnel->getState() : TunnelState::disabled;
 }
 
@@ -693,7 +761,45 @@ void StreamHub::handleConnection (std::unique_ptr<juce::StreamingSocket> sock)
         sendHttp (*sock, "405 Method Not Allowed", "text/plain", "", 0);
         return;
     }
-    const auto path = requestLine[1].upToFirstOccurrenceOf ("?", false, false);
+    auto path = requestLine[1].upToFirstOccurrenceOf ("?", false, false);
+
+    // Named tunnel: everything lives under /<session code>/. Anything else is an old or
+    // mistyped link -> friendly "link no longer active" page instead of the stream.
+    juce::String prefix;
+    {
+        const juce::ScopedLock sl (lock);
+        prefix = sessionPrefix;
+    }
+    if (prefix.isNotEmpty() && path != "/logo.svg")
+    {
+        if (path == prefix)
+        {
+            const auto resp = "HTTP/1.1 301 Moved Permanently\r\nLocation: " + prefix + "/\r\n"
+                              "Content-Length: 0\r\nConnection: close\r\n\r\n";
+            writeAll (*sock, resp.toRawUTF8(), resp.getNumBytesAsUTF8());
+            return;
+        }
+        if (! path.startsWith (prefix + "/"))
+        {
+            static const char* page =
+                "<!doctype html><html lang=\"sk\"><head><meta charset=\"utf-8\">"
+                "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">"
+                "<title>Samov Streamer</title><link rel=\"icon\" href=\"/logo.svg\">"
+                "<style>body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;"
+                "background:#0e1014;color:#e7eaf0;font:15px/1.5 -apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif}"
+                ".c{max-width:420px;padding:32px 20px;text-align:center}img{width:64px;height:64px}"
+                "h1{font-size:18px;letter-spacing:.03em;text-transform:uppercase;margin:16px 0 4px}"
+                "small{color:#8a93a3}p{color:#c3c8d2;margin:22px 0 0}</style></head><body><div class=\"c\">"
+                "<img src=\"/logo.svg\" alt=\"\"><h1>Samov Streamer</h1>"
+                "<small>Samo Posp&iacute;&scaron;il &middot; sound / mix / master</small>"
+                "<p>Tento odkaz u&zcaron; nie je akt&iacute;vny.<br>Po&zcaron;iadajte o nov&yacute; odkaz.</p>"
+                "<p><small>This listening link is no longer active. Please ask for a new one.</small></p>"
+                "</div></body></html>";
+            sendHttp (*sock, "404 Not Found", "text/html; charset=utf-8", page, strlen (page));
+            return;
+        }
+        path = path.substring (prefix.length());
+    }
 
     juce::StringPairArray headers (false);
     for (int i = 1; i < lines.size(); ++i)

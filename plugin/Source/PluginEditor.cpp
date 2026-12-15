@@ -1,5 +1,6 @@
 #include "PluginEditor.h"
 #include "BinaryData.h"
+#include "StreamSettings.h"
 
 namespace Colours_
 {
@@ -73,6 +74,12 @@ MixStreamerEditor::MixStreamerEditor (MixStreamerProcessor& p)
     copyBtn.onClick = [this] { copyLink(); };
     addAndMakeVisible (copyBtn);
 
+    setupBtn.setColour (juce::TextButton::buttonColourId, panel2);
+    setupBtn.setColour (juce::TextButton::textColourOffId, dim);
+    setupBtn.setTooltip ("Stable link via your own domain (Cloudflare Tunnel)");
+    setupBtn.onClick = [this] { openLinkSetup(); };
+    addAndMakeVisible (setupBtn);
+
     linkLabel.setFont (juce::FontOptions (12.0f));
     linkLabel.setColour (juce::Label::textColourId, dim);
     linkLabel.setMinimumHorizontalScale (0.7f);
@@ -127,12 +134,15 @@ void MixStreamerEditor::timerCallback()
     juce::String text, hint;
     juce::Colour col = warn;
 
-    if (! hub.isActive())                         { text = "Waiting for audio";  col = dim; hint = "Starts automatically when audio plays"; }
+    const auto serverError = hub.getServerError();
+    if (! hub.isActive() && serverError.isNotEmpty()) { text = "Cannot start";   col = err; hint = serverError; }
+    else if (! hub.isActive())                    { text = "Waiting for audio";  col = dim; hint = "Starts automatically when audio plays"; }
     else if (! proc.getSender().isStreaming())    { text = "Another instance is streaming"; }
     else switch (hub.getTunnelState())
     {
         case TunnelState::online:        text = "Online";                col = accent; break;
         case TunnelState::starting:      text = "Starting tunnel...";    hint = "Usually takes 3-10 s"; break;
+        case TunnelState::authError:     text = "Tunnel token rejected"; col = err; hint = "Check Link setup"; break;
         case TunnelState::verifying:     text = "Link warming up...";    break;
         case TunnelState::unconfirmed:   text = "Online (link not confirmed)"; break;
         case TunnelState::missingBinary: text = "cloudflared not found"; col = err; hint = "Install cloudflared or use the release build"; break;
@@ -228,6 +238,7 @@ void MixStreamerEditor::paint (juce::Graphics& g)
 
 void MixStreamerEditor::resized()
 {
+    setupBtn.setBounds (getLocalBounds().reduced (16).removeFromTop (24).removeFromRight (92));
     auto area = getLocalBounds().reduced (16);
     area.removeFromTop (headerH + 10 + 58 + 12 + 14 + 6);
 
@@ -242,4 +253,57 @@ void MixStreamerEditor::resized()
     linkLabel.setBounds (linkRow);
 
     feedbackLabel.setBounds (area.removeFromTop (22));
+}
+
+void MixStreamerEditor::openLinkSetup()
+{
+    const auto current = StreamSettings::load();
+    auto* w = new juce::AlertWindow ("Link setup",
+        "Stable link via your own domain (Cloudflare named tunnel).\n"
+        "In Cloudflare the public hostname must point to HTTP 127.0.0.1:"
+            + juce::String (StreamSettings::namedTunnelPort) + ".\n"
+        "Leave both fields empty to use a temporary trycloudflare.com link.",
+        juce::MessageBoxIconType::NoIcon);
+    w->addTextEditor ("host", current.host, "Public hostname (e.g. listen.example.sk)");
+    w->addTextEditor ("token", current.token, "Tunnel token", true);
+    w->addButton ("Save", 1, juce::KeyPress (juce::KeyPress::returnKey));
+    w->addButton ("Cancel", 0, juce::KeyPress (juce::KeyPress::escapeKey));
+
+    juce::Component::SafePointer<MixStreamerEditor> safeThis (this);
+    w->enterModalState (true, juce::ModalCallbackFunction::create ([safeThis, w] (int result)
+    {
+        if (result != 1) return;
+        const auto rawHost = w->getTextEditorContents ("host").trim();
+        const auto token   = w->getTextEditorContents ("token").trim();
+        StreamSettings::Tunnel t;
+
+        if (rawHost.isNotEmpty() || token.isNotEmpty())
+        {
+            t.host = StreamSettings::normaliseHost (rawHost);
+            t.token = token;
+            juce::String problem;
+            if (t.host.isEmpty())                                problem = "The hostname doesn't look right (e.g. listen.example.sk).";
+            else if (! StreamSettings::looksLikeTunnelToken (token)) problem = "The tunnel token doesn't look right. Copy the whole long string after --token.";
+            if (problem.isNotEmpty())
+            {
+                juce::AlertWindow::showMessageBoxAsync (juce::MessageBoxIconType::WarningIcon, "Link setup", problem);
+                return;
+            }
+        }
+
+        if (! StreamSettings::save (t))
+        {
+            juce::AlertWindow::showMessageBoxAsync (juce::MessageBoxIconType::WarningIcon, "Link setup", "Could not save the settings.");
+            return;
+        }
+        if (safeThis != nullptr)
+        {
+            // restart server + tunnel with the new settings (starts again when audio flows)
+            safeThis->proc.getHub().deactivate();
+            safeThis->feedbackLabel.setColour (juce::Label::textColourId, accent);
+            safeThis->feedbackLabel.setText (t.isSet() ? "Saved - stable link active" : "Saved - temporary links",
+                                             juce::dontSendNotification);
+            safeThis->feedbackUntil = juce::Time::getMillisecondCounter() + 4000;
+        }
+    }), true);
 }

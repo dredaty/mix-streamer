@@ -5,6 +5,8 @@
 //   MixStreamerHeadlessTest                    run the test (exit code 0 = pass)
 //   MixStreamerHeadlessTest --serve <seconds>  just stream a sine (for manual/browser tests)
 //   MixStreamerHeadlessTest --snapshot <png>   render the editor to a PNG
+//   MixStreamerHeadlessTest --named-test       named-tunnel mode with a fake cloudflared
+//                                              (MIXSTREAMER_CLOUDFLARED must point to it)
 //   MixStreamerHeadlessTest --tunnel-check <s> real cloudflared: wait until the public link
 //                                              is verified, then fetch it once more
 //
@@ -12,6 +14,7 @@
 #include "../Source/PluginProcessor.h"
 #include "../Source/Sha1.h"
 #include "../Source/DnsProbe.h"
+#include "../Source/StreamSettings.h"
 #include "WebSocketClient.h"
 #include <iostream>
 
@@ -99,6 +102,52 @@ int main (int argc, char** argv)
 
     Driver drv { *proc };
     auto& hub = proc->getHub();
+
+    if (mode == "--named-test")
+    {
+        // fake token in the real format: base64 of {"a":..,"t":..,"s":..}
+        const juce::String json = R"({"a":"acc","t":"tid","s":"c2VjcmV0"})";
+        const auto token = juce::Base64::toBase64 (json.toRawUTF8(), json.getNumBytesAsUTF8());
+        const auto saved = StreamSettings::load();
+        bool ok = check (StreamSettings::looksLikeTunnelToken (token) && ! StreamSettings::looksLikeTunnelToken ("nonsense"),
+                         "tunnel token validation");
+        ok &= check (StreamSettings::normaliseHost (" https://Listen.Example.sk/x ") == "listen.example.sk", "hostname normalisation");
+        StreamSettings::save ({ "listen.example.sk", token });
+
+        while (hub.getPublicUrl().isEmpty() && juce::Time::getMillisecondCounterHiRes() - drv.t0 < 15000)
+        {
+            drv.processDue();
+            juce::Thread::sleep (2);
+        }
+        const auto url = hub.getPublicUrl();
+        std::cout << "  url " << url << std::endl;
+        const auto code = url.fromFirstOccurrenceOf ("listen.example.sk/", false, false).upToFirstOccurrenceOf ("/", false, false);
+        ok &= check (hub.isNamedMode() && hub.getPort() == StreamSettings::namedTunnelPort, "named mode on fixed port 18765");
+        ok &= check (url.startsWith ("https://listen.example.sk/") && url.endsWith ("/") && code.length() == 8, "link = https://<host>/<8-char code>/");
+
+        const int port = hub.getPort();
+        ok &= check (httpGet (port, "/" + code + "/").contains ("<html"), "player served under /<code>/");
+        ok &= check (httpGet (port, "/" + code + "/worklet.js").contains ("registerProcessor"), "assets served under /<code>/");
+        ok &= check (httpGet (port, "/" + code).startsWith ("HTTP/1.1 301"), "/<code> redirects to /<code>/");
+        const auto ended = httpGet (port, "/");
+        ok &= check (ended.startsWith ("HTTP/1.1 404") && ended.contains ("nie je akt"), "old/wrong link -> 'no longer active' page");
+        ok &= check (httpGet (port, "/zzzzzzzz/").contains ("nie je akt"), "other code rejected");
+        ok &= check (httpGet (port, "/logo.svg").contains ("<svg"), "logo available for that page");
+
+        WebSocketClient ws1, ws2;
+        ok &= check (ws1.connect ("127.0.0.1", port, "/" + code + "/listen", 1000), "WebSocket under /<code>/listen");
+        ok &= check (! ws2.connect ("127.0.0.1", port, "/listen", 1000), "WebSocket without code refused");
+        ws1.disconnect();
+
+        const auto log = juce::File::getSpecialLocation (juce::File::tempDirectory)
+                             .getChildFile ("samov-streamer-cloudflared.log").loadFileAsString();
+        ok &= check (log.contains ("run --token <token>") && ! log.contains (token), "cloudflared run --token, token masked in log");
+
+        StreamSettings::save (saved);   // restore the user's settings
+        proc.reset();
+        std::cout << (ok ? "NAMED TEST PASSED" : "NAMED TEST FAILED") << std::endl;
+        return ok ? 0 : 1;
+    }
 
     if (mode == "--tunnel-check")
     {

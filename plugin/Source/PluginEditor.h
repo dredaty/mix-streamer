@@ -26,12 +26,13 @@ private:
     void timerCallback() override;
     void setQuality (int index);
     void copyLink();
+    void openLinkSetup();
 
     MixStreamerProcessor& proc;
     DarkLookAndFeel lnf;
     std::unique_ptr<juce::Drawable> logo;
 
-    juce::TextButton btn16 { "16-bit" }, btn24 { "24-bit" }, copyBtn { "Copy Link" };
+    juce::TextButton btn16 { "16-bit" }, btn24 { "24-bit" }, copyBtn { "Copy Link" }, setupBtn { "Link setup" };
     juce::Label linkLabel, feedbackLabel;
 
     juce::String statusText;

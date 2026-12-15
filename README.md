@@ -40,6 +40,18 @@ Stavy pluginu: *Waiting for audio* (nič nebeží), *Starting tunnel…*, *Onlin
 
 Log tunela: `%TEMP%\samov-streamer-cloudflared.log` / `$TMPDIR/samov-streamer-cloudflared.log`.
 
+## Stála adresa (vlastná doména, Cloudflare named tunnel)
+
+Bez nastavenia plugin používa dočasný tunel `https://<náhodné-slová>.trycloudflare.com/` (nový pri každom spustení, DNS sa môže zverejňovať aj vyše minúty).
+
+S vlastnou doménou v Cloudflare:
+
+1. Cloudflare → Zero Trust → Networks → Tunnels → vytvor tunel (typ Cloudflared), konektor neinštaluj, skopíruj len **token**.
+2. Public hostname: napr. `listen.example.sk` → Service **HTTP**, URL **`127.0.0.1:18765`** (nie `localhost`, server počúva len na IPv4), Path prázdny.
+3. V plugine **Link setup** → hostname + token → Save.
+
+Link má tvar `https://listen.example.sk/<kód>/`. Kód je nový pri každom spustení pluginu, starý link ukáže stránku „Tento odkaz už nie je aktívny“. Token sa ukladá len v profile používateľa (`%APPDATA%\Samov Streamer\`, `~/Library/Application Support/Samov Streamer/`), nie do projektu; v logu je maskovaný. Ten istý tunel môže byť nastavený na PC aj Macu, nesmú však streamovať naraz.
+
 ## Build zo zdrojákov
 
 JUCE 8.0.15 sa stiahne cez CMake FetchContent.
