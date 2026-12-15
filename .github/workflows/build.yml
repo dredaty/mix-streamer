@@ -78,6 +78,13 @@ jobs:
           lipo -info "$BUNDLE/Contents/MacOS/Samov Streamer" "$RES/cloudflared"
           codesign --verify --deep --strict "$BUNDLE"
 
+      - name: Real tunnel check (cloudflared + link verification)
+        continue-on-error: true      # Cloudflare quick tunnels have no SLA; don't block installers
+        run: |
+          if [ "$RUNNER_OS" = "Windows" ]; then CF="cloudflared.exe"; else CF="cloudflared"; fi
+          export MIXSTREAMER_CLOUDFLARED="$PWD/build/MixStreamer_artefacts/Release/VST3/Samov Streamer.vst3/Contents/Resources/$CF"
+          ${{ matrix.test }} --tunnel-check 120
+
       - name: Read version
         run: echo "APP_VERSION=$(sed -nE 's/^project\(MixStreamer VERSION ([0-9.]+).*/\1/p' CMakeLists.txt)" >> "$GITHUB_ENV"
 

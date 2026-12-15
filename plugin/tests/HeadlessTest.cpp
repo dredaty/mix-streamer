@@ -5,6 +5,8 @@
 //   MixStreamerHeadlessTest                    run the test (exit code 0 = pass)
 //   MixStreamerHeadlessTest --serve <seconds>  just stream a sine (for manual/browser tests)
 //   MixStreamerHeadlessTest --snapshot <png>   render the editor to a PNG
+//   MixStreamerHeadlessTest --tunnel-check <s> real cloudflared: wait until the public link
+//                                              is verified, then fetch it once more
 //
 // Set MIXSTREAMER_NO_TUNNEL=1 to skip cloudflared, or MIXSTREAMER_CLOUDFLARED=<path>.
 #include "../Source/PluginProcessor.h"
@@ -96,6 +98,32 @@ int main (int argc, char** argv)
 
     Driver drv { *proc };
     auto& hub = proc->getHub();
+
+    if (mode == "--tunnel-check")
+    {
+        const double secs = argc > 2 ? juce::String (argv[2]).getDoubleValue() : 120.0;
+        while (hub.getPublicUrl().isEmpty() && juce::Time::getMillisecondCounterHiRes() - drv.t0 < secs * 1000.0)
+        {
+            drv.processDue();
+            juce::Thread::sleep (2);
+        }
+        const auto url = hub.getPublicUrl();
+        std::cout << "verified URL: " << (url.isEmpty() ? juce::String ("(none)") : url)
+                  << " after " << (juce::Time::getMillisecondCounterHiRes() - drv.t0) / 1000.0 << " s" << std::endl;
+        bool ok = url.isNotEmpty();
+        if (ok)
+        {
+            int status = 0;
+            auto in = juce::URL (url).createInputStream (juce::URL::InputStreamOptions (juce::URL::ParameterHandling::inAddress)
+                                                             .withConnectionTimeoutMs (8000).withStatusCode (&status));
+            const auto page = in != nullptr ? in->readEntireStreamAsString() : juce::String();
+            ok = check (status == 200 && page.contains ("Samov Streamer"), "player page loads through the public URL");
+        }
+        std::cout << juce::File (juce::File::getSpecialLocation (juce::File::tempDirectory)
+                                     .getChildFile ("samov-streamer-cloudflared.log")).loadFileAsString() << std::endl;
+        std::cout << (ok ? "TUNNEL CHECK PASSED" : "TUNNEL CHECK FAILED") << std::endl;
+        return ok ? 0 : 1;
+    }
 
     if (mode == "--serve")
     {

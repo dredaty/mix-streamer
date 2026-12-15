@@ -207,17 +207,24 @@ private:
 };
 
 //==============================================================================
-/** Runs `cloudflared tunnel --url http://127.0.0.1:<port>` and parses the public URL. */
+/** Runs `cloudflared tunnel --url http://127.0.0.1:<port>` and parses the public URL.
+    The URL is only handed out (Copy Link) after it has been verified end-to-end:
+    1) Cloudflare's own resolver (DNS-over-HTTPS) knows the hostname, so nobody's
+       DNS cache gets a "does not exist" answer from an early lookup, and
+    2) GET <url>/api/status through the tunnel returns this instance's token.
+    If that doesn't happen within ~45 s, cloudflared is restarted (new URL). */
 class CloudflaredTunnel : public juce::Thread
 {
 public:
-    explicit CloudflaredTunnel (int localPort) : juce::Thread ("MixStreamer Tunnel"), port (localPort) {}
+    CloudflaredTunnel (int localPort, juce::String instanceToken)
+        : juce::Thread ("MixStreamer Tunnel"), port (localPort), token (std::move (instanceToken)) {}
     ~CloudflaredTunnel() override { stop(); }
 
     void stop()
     {
         signalThreadShouldExit();
         notify();
+        stopVerifier();
         {
             const juce::ScopedLock sl (lock);
             if (proc != nullptr) proc->kill();
@@ -225,7 +232,8 @@ public:
         stopThread (5000);
     }
 
-    juce::String getUrl() const     { const juce::ScopedLock sl (lock); return url; }
+    /** Only returns a URL that has been verified to work for listeners. */
+    juce::String getUrl() const     { const juce::ScopedLock sl (lock); return verifiedUrl; }
     TunnelState getState() const    { return state.load(); }
 
     static juce::File findBinary()
@@ -275,16 +283,144 @@ public:
     }
 
 private:
+    //--------------------------------------------------------------------------
+    struct Verifier : public juce::Thread
+    {
+        Verifier (CloudflaredTunnel& t, juce::String u)
+            : juce::Thread ("MixStreamer Link Check"), owner (t), url (std::move (u)) {}
+        void run() override { owner.verify (*this, url); }
+        CloudflaredTunnel& owner;
+        const juce::String url;
+    };
+
+    void logLine (const juce::String& text)
+    {
+        const juce::ScopedLock sl (logLock);
+        if (log != nullptr) { log->writeText (text + "\n", false, false, nullptr); log->flush(); }
+    }
+
+    void stopVerifier()
+    {
+        std::unique_ptr<Verifier> v;
+        {
+            const juce::ScopedLock sl (lock);
+            v = std::move (verifier);
+        }
+        if (v != nullptr)
+        {
+            v->signalThreadShouldExit();
+            v->notify();
+            v->stopThread (8000);   // HTTP requests time out after a few seconds
+        }
+    }
+
+    void startVerifier (const juce::String& candidate)
+    {
+        stopVerifier();
+        state = TunnelState::verifying;
+        auto v = std::make_unique<Verifier> (*this, candidate);
+        v->startThread();
+        const juce::ScopedLock sl (lock);
+        verifier = std::move (v);
+    }
+
+    /** 1 = hostname resolves on Cloudflare's resolver, 0 = not yet, -1 = DoH not reachable. */
+    static int dohLookup (const juce::String& host)
+    {
+        const auto u = juce::URL ("https://cloudflare-dns.com/dns-query")
+                           .withParameter ("name", host)
+                           .withParameter ("type", "A");
+        int status = 0;
+        auto stream = u.createInputStream (juce::URL::InputStreamOptions (juce::URL::ParameterHandling::inAddress)
+                                               .withExtraHeaders ("Accept: application/dns-json")
+                                               .withConnectionTimeoutMs (4000)
+                                               .withStatusCode (&status));
+        if (stream == nullptr || status != 200) return -1;
+        const auto json = juce::JSON::parse (stream->readEntireStreamAsString());
+        if (! json.isObject()) return -1;
+        const auto answer = json.getProperty ("Answer", {});
+        return ((int) json.getProperty ("Status", -1) == 0 && answer.isArray() && answer.size() > 0) ? 1 : 0;
+    }
+
+    /** End-to-end: does <url>/api/status come back from *this* plug-in instance? */
+    bool reachable (const juce::String& url) const
+    {
+        int status = 0;
+        auto stream = juce::URL (url).getChildURL ("api/status")
+                          .createInputStream (juce::URL::InputStreamOptions (juce::URL::ParameterHandling::inAddress)
+                                                  .withConnectionTimeoutMs (6000)
+                                                  .withStatusCode (&status));
+        return stream != nullptr && status == 200 && stream->readEntireStreamAsString().contains (token);
+    }
+
+    void verify (juce::Thread& th, const juce::String& url)
+    {
+        auto setVerified = [&] (const juce::String& note)
+        {
+            { const juce::ScopedLock sl (lock); verifiedUrl = url; }
+            state = TunnelState::online;
+            failedVerifications = 0;
+            logLine ("[link verified" + note + "] " + url);
+        };
+
+        if (juce::SystemStats::getEnvironmentVariable ("MIXSTREAMER_SKIP_LINK_CHECK", {}) == "1")
+        {
+            setVerified (" (check skipped)");
+            return;
+        }
+
+        const auto host = juce::URL (url).getDomain();
+        const auto t0 = juce::Time::getMillisecondCounter();
+        auto elapsed = [t0] { return juce::Time::getMillisecondCounter() - t0; };
+        constexpr juce::uint32 timeoutMs = 45000;
+
+        // 1) wait until the hostname exists in DNS (asking Cloudflare directly, which
+        //    doesn't leave a negative answer in the local or the ISP's DNS cache)
+        bool dohUnavailable = false;
+        while (! th.threadShouldExit() && elapsed() < timeoutMs)
+        {
+            const int r = dohLookup (host);
+            if (r == 1) break;
+            if (r < 0) { dohUnavailable = true; break; }
+            th.wait (1500);
+        }
+        if (dohUnavailable)
+        {
+            logLine ("[link check: DNS-over-HTTPS not reachable, waiting 10 s instead]");
+            th.wait (10000);
+        }
+
+        // 2) request through the public URL
+        while (! th.threadShouldExit() && elapsed() < timeoutMs)
+        {
+            if (reachable (url)) { setVerified (" after " + juce::String (elapsed() / 1000.0, 1) + " s"); return; }
+            th.wait (2500);
+        }
+        if (th.threadShouldExit()) return;
+
+        if (++failedVerifications <= 2)
+        {
+            logLine ("[link not reachable after 45 s - restarting tunnel for a new link]");
+            restartRequested = true;
+            const juce::ScopedLock sl (lock);
+            if (proc != nullptr) proc->kill();
+        }
+        else
+        {
+            // The check itself may be what's failing (e.g. filtered network). Don't loop forever.
+            setVerified (" UNCONFIRMED - check failed 3x, handing out link anyway");
+        }
+    }
+
     void run() override
     {
         int backoffMs = 2000;
-        juce::FileOutputStream* log = nullptr;
-        std::unique_ptr<juce::FileOutputStream> logOwner;
         {
             juce::File lf (tunnelLogPath());
             lf.deleteFile();
-            logOwner = std::make_unique<juce::FileOutputStream> (lf);
-            if (logOwner->openedOk()) log = logOwner.get();
+            auto stream = std::make_unique<juce::FileOutputStream> (lf);
+            const juce::ScopedLock sl (logLock);
+            if (stream->openedOk()) log = std::move (stream);
         }
 
         while (! threadShouldExit())
@@ -301,10 +437,11 @@ private:
            #endif
 
             state = TunnelState::starting;
+            restartRequested = false;
             juce::ChildProcess child;
             const juce::StringArray args { bin.getFullPathName(), "tunnel", "--no-autoupdate",
                                            "--url", "http://127.0.0.1:" + juce::String (port) };
-            if (log) log->writeText ("$ " + args.joinIntoString (" ") + "\n", false, false, nullptr);
+            logLine ("$ " + args.joinIntoString (" "));
 
             if (! child.start (args, juce::ChildProcess::wantStdOut | juce::ChildProcess::wantStdErr))
             {
@@ -318,7 +455,8 @@ private:
                 proc = &child;
             }
 
-            juce::String line;
+            juce::String line, candidate;
+            bool registered = false, verifyStarted = false;
             for (;;)
             {
                 char c;
@@ -328,27 +466,38 @@ private:
                     break;
                 if (c != '\n') { if (line.length() < 2000) line += c; continue; }
 
-                if (log) { log->writeText (line + "\n", false, false, nullptr); log->flush(); }
-                const auto found = extractUrl (line);
-                if (found.isNotEmpty())
+                logLine (line);
+                if (candidate.isEmpty())
+                    candidate = extractUrl (line);
+                if (line.contains ("Registered tunnel connection"))
+                    registered = true;
+
+                if (! verifyStarted && candidate.isNotEmpty() && registered)
                 {
-                    { const juce::ScopedLock sl (lock); url = found; }
-                    state = TunnelState::online;
+                    verifyStarted = true;
                     backoffMs = 2000;
+                    startVerifier (candidate);
                 }
                 line.clear();
             }
 
+            stopVerifier();
             {
                 const juce::ScopedLock sl (lock);
                 proc = nullptr;
-                url.clear();
+                verifiedUrl.clear();
             }
             child.kill();
             if (threadShouldExit()) break;
 
+            if (restartRequested)
+            {
+                state = TunnelState::starting;
+                wait (1000);
+                continue;
+            }
             state = TunnelState::error;
-            if (log) log->writeText ("[cloudflared exited, restarting]\n", false, false, nullptr);
+            logLine ("[cloudflared exited, restarting]");
             wait (backoffMs);
             backoffMs = juce::jmin (backoffMs * 2, 60000);
         }
@@ -369,14 +518,22 @@ private:
     }
 
     const int port;
-    juce::CriticalSection lock;
+    const juce::String token;
+    juce::CriticalSection lock;          // proc, verifiedUrl, verifier
     juce::ChildProcess* proc = nullptr;
-    juce::String url;
+    juce::String verifiedUrl;
+    std::unique_ptr<Verifier> verifier;
     std::atomic<TunnelState> state { TunnelState::idle };
+    std::atomic<bool> restartRequested { false };
+    std::atomic<int> failedVerifications { 0 };
+    juce::CriticalSection logLock;
+    std::unique_ptr<juce::FileOutputStream> log;
 };
 
 //==============================================================================
-StreamHub::StreamHub() : juce::Thread ("MixStreamer HTTP") {}
+StreamHub::StreamHub() : juce::Thread ("MixStreamer HTTP"),
+    instanceToken (juce::String::toHexString (juce::Random::getSystemRandom().nextInt64())
+                   + juce::String::toHexString (juce::Random::getSystemRandom().nextInt64())) {}
 
 StreamHub::~StreamHub()
 {
@@ -399,7 +556,7 @@ void StreamHub::activate()
 
     if (juce::SystemStats::getEnvironmentVariable ("MIXSTREAMER_NO_TUNNEL", {}) != "1")
     {
-        tunnel = std::make_unique<CloudflaredTunnel> (port.load());
+        tunnel = std::make_unique<CloudflaredTunnel> (port.load(), instanceToken);
         tunnel->startThread();
     }
     active = true;
@@ -470,6 +627,7 @@ juce::String StreamHub::statusJson() const
     else
         o->setProperty ("format", juce::var());
     o->setProperty ("publicUrl", getPublicUrl());
+    o->setProperty ("instance", instanceToken);
     return juce::JSON::toString (juce::var (o), true);
 }
 
