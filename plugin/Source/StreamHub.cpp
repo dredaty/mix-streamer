@@ -324,8 +324,9 @@ private:
         verifier = std::move (v);
     }
 
-    /** 1 = hostname resolves on Cloudflare's resolver, 0 = not yet, -1 = DoH not reachable. */
-    static int dohLookup (const juce::String& host)
+    /** 1 = hostname resolves on Cloudflare's resolver, 0 = not yet, -1 = DoH not reachable.
+        `detail` receives a short description for the log. */
+    static int dohLookup (const juce::String& host, juce::String& detail)
     {
         const auto u = juce::URL ("https://cloudflare-dns.com/dns-query")
                            .withParameter ("name", host)
@@ -335,22 +336,34 @@ private:
                                                .withExtraHeaders ("Accept: application/dns-json")
                                                .withConnectionTimeoutMs (4000)
                                                .withStatusCode (&status));
-        if (stream == nullptr || status != 200) return -1;
-        const auto json = juce::JSON::parse (stream->readEntireStreamAsString());
-        if (! json.isObject()) return -1;
+        if (stream == nullptr) { detail = "no connection"; return -1; }
+        const auto body = stream->readEntireStreamAsString();
+        const auto json = juce::JSON::parse (body);
+        if (status != 200 || ! json.isObject())
+        {
+            detail = "HTTP " + juce::String (status) + " " + body.substring (0, 80).replaceCharacters ("\r\n", "  ");
+            return -1;
+        }
         const auto answer = json.getProperty ("Answer", {});
-        return ((int) json.getProperty ("Status", -1) == 0 && answer.isArray() && answer.size() > 0) ? 1 : 0;
+        const int rcode = (int) json.getProperty ("Status", -1);
+        detail = "rcode " + juce::String (rcode) + ", answers " + juce::String (answer.isArray() ? answer.size() : 0);
+        return (rcode == 0 && answer.isArray() && answer.size() > 0) ? 1 : 0;
     }
 
     /** End-to-end: does <url>/api/status come back from *this* plug-in instance? */
-    bool reachable (const juce::String& url) const
+    bool reachable (const juce::String& url, juce::String& detail) const
     {
         int status = 0;
         auto stream = juce::URL (url).getChildURL ("api/status")
                           .createInputStream (juce::URL::InputStreamOptions (juce::URL::ParameterHandling::inAddress)
                                                   .withConnectionTimeoutMs (6000)
                                                   .withStatusCode (&status));
-        return stream != nullptr && status == 200 && stream->readEntireStreamAsString().contains (token);
+        if (stream == nullptr) { detail = "no connection (DNS/TLS?)"; return false; }
+        const auto body = stream->readEntireStreamAsString();
+        const bool ok = status == 200 && body.contains (token);
+        detail = "HTTP " + juce::String (status) + ", " + juce::String (body.length()) + " bytes"
+               + (ok ? ", token ok" : ", token missing");
+        return ok;
     }
 
     void verify (juce::Thread& th, const juce::String& url)
@@ -374,26 +387,33 @@ private:
         auto elapsed = [t0] { return juce::Time::getMillisecondCounter() - t0; };
         constexpr juce::uint32 timeoutMs = 45000;
 
+        auto stamp = [&] { return "[" + juce::String (elapsed() / 1000.0, 1) + " s] "; };
+
         // 1) wait until the hostname exists in DNS (asking Cloudflare directly, which
         //    doesn't leave a negative answer in the local or the ISP's DNS cache)
         bool dohUnavailable = false;
         while (! th.threadShouldExit() && elapsed() < timeoutMs)
         {
-            const int r = dohLookup (host);
+            juce::String detail;
+            const int r = dohLookup (host, detail);
+            logLine (stamp() + "DNS check: " + detail);
             if (r == 1) break;
             if (r < 0) { dohUnavailable = true; break; }
             th.wait (1500);
         }
         if (dohUnavailable)
         {
-            logLine ("[link check: DNS-over-HTTPS not reachable, waiting 10 s instead]");
+            logLine (stamp() + "DNS-over-HTTPS not usable, waiting 10 s instead");
             th.wait (10000);
         }
 
         // 2) request through the public URL
         while (! th.threadShouldExit() && elapsed() < timeoutMs)
         {
-            if (reachable (url)) { setVerified (" after " + juce::String (elapsed() / 1000.0, 1) + " s"); return; }
+            juce::String detail;
+            const bool ok = reachable (url, detail);
+            logLine (stamp() + "link check: " + detail);
+            if (ok) { setVerified (" after " + juce::String (elapsed() / 1000.0, 1) + " s"); return; }
             th.wait (2500);
         }
         if (th.threadShouldExit()) return;
