@@ -133,7 +133,7 @@ void MixStreamerEditor::timerCallback()
     {
         case TunnelState::online:        text = "Online";                col = accent; break;
         case TunnelState::starting:      text = "Starting tunnel...";    hint = "Usually takes 3-10 s"; break;
-        case TunnelState::verifying:     text = "Checking link...";      hint = "Link appears once it works for listeners"; break;
+        case TunnelState::verifying:     text = "Checking link...";      hint = "Link appears once it works (up to ~2 min)"; break;
         case TunnelState::missingBinary: text = "cloudflared not found"; col = err; hint = "Install cloudflared or use the release build"; break;
         case TunnelState::error:         text = "Tunnel offline - retrying"; col = err; hint = "Check internet connection"; break;
         case TunnelState::disabled:      text = "Local only";            col = accent;

@@ -213,7 +213,7 @@ private:
     1) the zone's authoritative DNS servers know the hostname (asked directly, so no
        resolver anywhere caches an early "does not exist" answer), and
     2) GET <url>/api/status through the tunnel returns this instance's token.
-    If that doesn't happen within ~45 s, cloudflared is restarted (new URL). */
+    If that doesn't happen within 3 min, cloudflared is restarted (new URL). */
 class CloudflaredTunnel : public juce::Thread
 {
 public:
@@ -360,21 +360,24 @@ private:
         const auto host = juce::URL (url).getDomain();
         const auto t0 = juce::Time::getMillisecondCounter();
         auto elapsed = [t0] { return juce::Time::getMillisecondCounter() - t0; };
-        constexpr juce::uint32 timeoutMs = 45000;
+        // Quick-tunnel DNS records can take well over a minute to appear (measured in CI),
+        // so wait long before giving up on this URL.
+        constexpr juce::uint32 timeoutMs = 180000;
 
         auto stamp = [&] { return "[" + juce::String (elapsed() / 1000.0, 1) + " s] "; };
 
         // 1) wait until the hostname exists, asking the zone's authoritative servers
         //    directly (no resolver in between that could cache an early "doesn't exist")
         bool dnsUnknown = false;
-        while (! th.threadShouldExit() && elapsed() < timeoutMs)
+        for (int attempt = 0; ! th.threadShouldExit() && elapsed() < timeoutMs; ++attempt)
         {
             juce::String detail;
             const int r = DnsProbe::lookup (host, "trycloudflare.com", detail);
-            logLine (stamp() + "DNS check: " + detail);
+            if (r != 0 || attempt % 10 == 0)
+                logLine (stamp() + "DNS check: " + detail);
             if (r == 1) break;
             if (r < 0) { dnsUnknown = true; break; }
-            th.wait (1000);
+            th.wait (1500);
         }
         if (dnsUnknown)
         {
@@ -395,7 +398,7 @@ private:
 
         if (++failedVerifications <= 2)
         {
-            logLine ("[link not reachable after 45 s - restarting tunnel for a new link]");
+            logLine ("[link not reachable after 3 min - restarting tunnel for a new link]");
             restartRequested = true;
             const juce::ScopedLock sl (lock);
             if (proc != nullptr) proc->kill();
