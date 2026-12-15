@@ -1,5 +1,6 @@
 #include "StreamHub.h"
 #include "Sha1.h"
+#include "DnsProbe.h"
 #include "BinaryData.h"
 #include <deque>
 
@@ -209,8 +210,8 @@ private:
 //==============================================================================
 /** Runs `cloudflared tunnel --url http://127.0.0.1:<port>` and parses the public URL.
     The URL is only handed out (Copy Link) after it has been verified end-to-end:
-    1) Cloudflare's own resolver (DNS-over-HTTPS) knows the hostname, so nobody's
-       DNS cache gets a "does not exist" answer from an early lookup, and
+    1) the zone's authoritative DNS servers know the hostname (asked directly, so no
+       resolver anywhere caches an early "does not exist" answer), and
     2) GET <url>/api/status through the tunnel returns this instance's token.
     If that doesn't happen within ~45 s, cloudflared is restarted (new URL). */
 class CloudflaredTunnel : public juce::Thread
@@ -324,32 +325,6 @@ private:
         verifier = std::move (v);
     }
 
-    /** 1 = hostname resolves on Cloudflare's resolver, 0 = not yet, -1 = DoH not reachable.
-        `detail` receives a short description for the log. */
-    static int dohLookup (const juce::String& host, juce::String& detail)
-    {
-        const auto u = juce::URL ("https://cloudflare-dns.com/dns-query")
-                           .withParameter ("name", host)
-                           .withParameter ("type", "A");
-        int status = 0;
-        auto stream = u.createInputStream (juce::URL::InputStreamOptions (juce::URL::ParameterHandling::inAddress)
-                                               .withExtraHeaders ("Accept: application/dns-json")
-                                               .withConnectionTimeoutMs (4000)
-                                               .withStatusCode (&status));
-        if (stream == nullptr) { detail = "no connection"; return -1; }
-        const auto body = stream->readEntireStreamAsString();
-        const auto json = juce::JSON::parse (body);
-        if (status != 200 || ! json.isObject())
-        {
-            detail = "HTTP " + juce::String (status) + " " + body.substring (0, 80).replaceCharacters ("\r\n", "  ");
-            return -1;
-        }
-        const auto answer = json.getProperty ("Answer", {});
-        const int rcode = (int) json.getProperty ("Status", -1);
-        detail = "rcode " + juce::String (rcode) + ", answers " + juce::String (answer.isArray() ? answer.size() : 0);
-        return (rcode == 0 && answer.isArray() && answer.size() > 0) ? 1 : 0;
-    }
-
     /** End-to-end: does <url>/api/status come back from *this* plug-in instance? */
     bool reachable (const juce::String& url, juce::String& detail) const
     {
@@ -389,22 +364,22 @@ private:
 
         auto stamp = [&] { return "[" + juce::String (elapsed() / 1000.0, 1) + " s] "; };
 
-        // 1) wait until the hostname exists in DNS (asking Cloudflare directly, which
-        //    doesn't leave a negative answer in the local or the ISP's DNS cache)
-        bool dohUnavailable = false;
+        // 1) wait until the hostname exists, asking the zone's authoritative servers
+        //    directly (no resolver in between that could cache an early "doesn't exist")
+        bool dnsUnknown = false;
         while (! th.threadShouldExit() && elapsed() < timeoutMs)
         {
             juce::String detail;
-            const int r = dohLookup (host, detail);
+            const int r = DnsProbe::lookup (host, "trycloudflare.com", detail);
             logLine (stamp() + "DNS check: " + detail);
             if (r == 1) break;
-            if (r < 0) { dohUnavailable = true; break; }
-            th.wait (1500);
+            if (r < 0) { dnsUnknown = true; break; }
+            th.wait (1000);
         }
-        if (dohUnavailable)
+        if (dnsUnknown)
         {
-            logLine (stamp() + "DNS-over-HTTPS not usable, waiting 10 s instead");
-            th.wait (10000);
+            logLine (stamp() + "DNS check not possible here, waiting 15 s before testing the link");
+            th.wait (15000);
         }
 
         // 2) request through the public URL

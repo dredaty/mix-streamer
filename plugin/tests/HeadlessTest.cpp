@@ -11,6 +11,7 @@
 // Set MIXSTREAMER_NO_TUNNEL=1 to skip cloudflared, or MIXSTREAMER_CLOUDFLARED=<path>.
 #include "../Source/PluginProcessor.h"
 #include "../Source/Sha1.h"
+#include "../Source/DnsProbe.h"
 #include "WebSocketClient.h"
 #include <iostream>
 
@@ -144,6 +145,19 @@ int main (int argc, char** argv)
         const juce::String key = "dGhlIHNhbXBsZSBub25jZQ==258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
         const auto d = sha1 (key.toRawUTF8(), (size_t) key.length());
         ok &= check (juce::Base64::toBase64 (d.data(), d.size()) == "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=", "SHA-1 / RFC 6455 accept key");
+    }
+
+    {
+        const auto q = DnsProbe::buildQuery ("abc-def.trycloudflare.com", 0x1234);
+        const juce::uint8 expect[] = { 0x12,0x34, 0,0, 0,1, 0,0, 0,0, 0,0,
+            7,'a','b','c','-','d','e','f', 13,'t','r','y','c','l','o','u','d','f','l','a','r','e', 3,'c','o','m', 0, 0,1, 0,1 };
+        ok &= check (q.getSize() == sizeof (expect) && memcmp (q.getData(), expect, sizeof (expect)) == 0, "DNS query wire format");
+        juce::uint8 resp[12] = { 0x12,0x34, 0x84,0x00, 0,1, 0,1, 0,0, 0,0 };
+        const bool exists = DnsProbe::parseResponse (resp, 12, 0x1234) == 1;
+        resp[3] = 0x03; resp[7] = 0;
+        const bool nx = DnsProbe::parseResponse (resp, 12, 0x1234) == 0;
+        const bool wrongId = DnsProbe::parseResponse (resp, 12, 0x9999) == -1;
+        ok &= check (exists && nx && wrongId, "DNS response parsing (exists / NXDOMAIN / foreign id)");
     }
 
     // 1) nothing must start before audio has flowed for ~0.5 s (plug-in scan safety)
