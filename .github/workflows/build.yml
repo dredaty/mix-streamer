@@ -28,7 +28,9 @@ jobs:
             configure: cmake -B build -A x64 -DMIXSTREAMER_BUILD_TESTS=ON
             test: build/MixStreamerHeadlessTest_artefacts/Release/MixStreamerHeadlessTest.exe
           - name: macOS Universal
-            os: macos-latest
+            # Intel runner: arm64 macOS runners are often unavailable (capacity); the
+            # build is still Universal (arm64 + x86_64), Xcode cross-compiles arm64.
+            os: macos-15-intel
             artifact: SamovStreamer-VST3-macOS-Universal
             installer: SamovStreamer-Installer-macOS
             configure: cmake -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_ARCHITECTURES="arm64;x86_64" -DMIXSTREAMER_BUILD_TESTS=ON
